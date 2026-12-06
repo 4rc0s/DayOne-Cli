@@ -145,6 +145,8 @@ pub struct App {
     base_url: String,
     pub user: Option<UserSummary>,
     pub focus: Focus,
+    /// The Journals pane is hidden (Ctrl+B); its width goes to the content pane.
+    pub sidebar_hidden: bool,
     pub journals: Vec<JournalItem>,
     pub daily_chat_days: Vec<DailyChatDay>,
     pub sidebar: SidebarSection,
@@ -193,6 +195,7 @@ impl App {
             base_url: base_url.to_string(),
             user,
             focus: Focus::Sidebar,
+            sidebar_hidden: false,
             journals,
             daily_chat_days,
             sidebar,
@@ -276,6 +279,7 @@ impl App {
             Action::Enter => self.enter_selection(store),
             Action::Back => self.back(),
             Action::Cycle(dir) => self.cycle_focus(dir),
+            Action::ToggleSidebar => self.toggle_sidebar(),
             Action::ScrollRight(delta) => self.scroll_right(delta),
             Action::ClickSidebar(offset) => {
                 self.focus = Focus::Sidebar;
@@ -1011,8 +1015,19 @@ impl App {
     fn back(&mut self) {
         match self.focus {
             Focus::Right => self.focus = Focus::Middle,
-            Focus::Middle => self.focus = Focus::Sidebar,
+            Focus::Middle => {
+                // Going back to the journals brings a hidden Journals pane back.
+                self.sidebar_hidden = false;
+                self.focus = Focus::Sidebar;
+            }
             Focus::Sidebar => {}
+        }
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.sidebar_hidden = !self.sidebar_hidden;
+        if self.sidebar_hidden && self.focus == Focus::Sidebar {
+            self.focus = Focus::Middle;
         }
     }
 
@@ -1025,6 +1040,10 @@ impl App {
             (Focus::Middle, CycleDir::Backward) => Focus::Sidebar,
             (Focus::Right, CycleDir::Backward) => Focus::Middle,
         };
+        // Tab never lands on a hidden pane.
+        if self.sidebar_hidden && self.focus == Focus::Sidebar {
+            self.cycle_focus(dir);
+        }
     }
 
     /// Largest scroll offset that still keeps content on screen. Zero when the
@@ -1288,6 +1307,48 @@ mod tests {
                 ),
             )
             .expect("entry");
+    }
+
+    fn app_with_journal(store: &Store) -> App {
+        upsert_journal(store, "J1", "Journal One");
+        upsert_entry(store, "E1", "J1", 1_700_000_000_000, "hello");
+        App::new("staging".to_string(), STAGING_URL, store).expect("app")
+    }
+
+    #[test]
+    fn hiding_sidebar_moves_focus_off_it_and_showing_keeps_focus() {
+        let (_dir, store) = test_store();
+        let mut app = app_with_journal(&store);
+        assert_eq!(app.focus, Focus::Sidebar);
+        app.apply(Action::ToggleSidebar, &store);
+        assert!(app.sidebar_hidden);
+        assert_eq!(app.focus, Focus::Middle);
+        app.apply(Action::ToggleSidebar, &store);
+        assert!(!app.sidebar_hidden);
+        assert_eq!(app.focus, Focus::Middle);
+    }
+
+    #[test]
+    fn tab_skips_hidden_sidebar_in_both_directions() {
+        let (_dir, store) = test_store();
+        let mut app = app_with_journal(&store);
+        app.apply(Action::ToggleSidebar, &store);
+        app.focus = Focus::Right;
+        app.apply(Action::Cycle(CycleDir::Forward), &store);
+        assert_eq!(app.focus, Focus::Middle);
+        app.apply(Action::Cycle(CycleDir::Backward), &store);
+        assert_eq!(app.focus, Focus::Right);
+        assert!(app.sidebar_hidden);
+    }
+
+    #[test]
+    fn back_from_entries_reveals_hidden_sidebar() {
+        let (_dir, store) = test_store();
+        let mut app = app_with_journal(&store);
+        app.apply(Action::ToggleSidebar, &store);
+        app.apply(Action::Back, &store);
+        assert!(!app.sidebar_hidden);
+        assert_eq!(app.focus, Focus::Sidebar);
     }
 
     #[test]

@@ -44,6 +44,8 @@ pub enum Action {
     Enter,
     Back,
     Cycle(CycleDir),
+    /// Hide or show the Journals pane, giving its width to the content pane.
+    ToggleSidebar,
     ScrollRight(Delta),
     ClickSidebar(u16),
     ClickMiddle(u16),
@@ -102,6 +104,9 @@ pub enum Action {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PaneRects {
     pub sidebar: Rect,
+    /// One-column `»` strip shown in place of a hidden Journals pane; a click
+    /// on it shows the pane again. Zero-sized while the pane is visible.
+    pub collapsed_strip: Rect,
     pub middle: Rect,
     pub right: Rect,
     pub sidebar_list_top: u16,
@@ -164,6 +169,7 @@ fn translate_key(focus: Focus, key: KeyEvent) -> Action {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
             KeyCode::Char('c') => return Action::Quit,
+            KeyCode::Char('b') => return Action::ToggleSidebar,
             KeyCode::Char('y') => return Action::CopyToClipboard,
             KeyCode::Char('n') => return Action::NewEntry,
             KeyCode::Char('d') => return Action::Delete,
@@ -208,6 +214,7 @@ fn translate_edit_key(key: KeyEvent) -> Action {
             KeyCode::Char('y') => Action::EditCopySelection,
             KeyCode::Char('a') => Action::EditMove(EditMove::Home, false),
             KeyCode::Char('e') => Action::EditMove(EditMove::End, false),
+            KeyCode::Char('b') => Action::ToggleSidebar,
             KeyCode::Home => Action::EditMove(EditMove::DocStart, shift),
             KeyCode::End => Action::EditMove(EditMove::DocEnd, shift),
             _ => Action::NoOp,
@@ -237,7 +244,9 @@ fn translate_edit_mouse(rects: PaneRects, mouse: MouseEvent) -> Action {
     let rel_col = mouse.column.saturating_sub(content_x);
     let rel_row = mouse.row.saturating_sub(rects.right_content_top);
     let in_content = inside(rects.right, mouse.column, mouse.row);
+    let on_strip = inside(rects.collapsed_strip, mouse.column, mouse.row);
     match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) if on_strip => Action::ToggleSidebar,
         MouseEventKind::Down(MouseButton::Left) if in_content => {
             Action::EditClick(rel_col, rel_row)
         }
@@ -252,7 +261,9 @@ fn translate_mouse(rects: PaneRects, mouse: MouseEvent) -> Action {
     let (x, y) = (mouse.column, mouse.row);
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
-            if inside(rects.sidebar, x, y) {
+            if inside(rects.collapsed_strip, x, y) {
+                Action::ToggleSidebar
+            } else if inside(rects.sidebar, x, y) {
                 let offset = y.saturating_sub(rects.sidebar_list_top);
                 Action::ClickSidebar(offset)
             } else if inside(rects.middle, x, y) {
@@ -345,6 +356,7 @@ mod tests {
     fn rects() -> PaneRects {
         PaneRects {
             sidebar: Rect::new(0, 1, 10, 20),
+            collapsed_strip: Rect::default(),
             middle: Rect::new(10, 1, 20, 20),
             right: Rect::new(30, 1, 30, 20),
             sidebar_list_top: 2,
@@ -370,6 +382,109 @@ mod tests {
         assert_eq!(
             translate(Focus::Sidebar, rects(), false, Prompt::None, ctrl('c')),
             Action::Quit
+        );
+    }
+
+    #[test]
+    fn ctrl_b_toggles_sidebar_when_browsing_and_editing() {
+        for focus in [Focus::Sidebar, Focus::Middle, Focus::Right] {
+            assert_eq!(
+                translate(focus, rects(), false, Prompt::None, ctrl('b')),
+                Action::ToggleSidebar
+            );
+        }
+        assert_eq!(
+            translate(Focus::Right, rects(), true, Prompt::None, ctrl('b')),
+            Action::ToggleSidebar
+        );
+        // A plain `b` is still text in the editor.
+        assert_eq!(
+            translate(
+                Focus::Right,
+                rects(),
+                true,
+                Prompt::None,
+                key(KeyCode::Char('b'))
+            ),
+            Action::EditInsertChar('b')
+        );
+        // Prompts swallow it.
+        for prompt in [Prompt::UnsavedChanges, Prompt::DeleteEntry] {
+            assert_eq!(
+                translate(Focus::Middle, rects(), false, prompt, ctrl('b')),
+                Action::NoOp
+            );
+        }
+    }
+
+    fn left_click(column: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    /// Layout with the Journals pane hidden: a one-column strip, then the
+    /// entry list and the content pane.
+    fn collapsed_rects() -> PaneRects {
+        PaneRects {
+            sidebar: Rect::new(1, 1, 0, 20),
+            collapsed_strip: Rect::new(0, 1, 1, 20),
+            middle: Rect::new(1, 1, 20, 20),
+            right: Rect::new(21, 1, 30, 20),
+            sidebar_list_top: 2,
+            middle_list_top: 2,
+            right_content_top: 2,
+        }
+    }
+
+    #[test]
+    fn clicking_the_collapsed_strip_shows_the_sidebar() {
+        for row in [1, 10, 20] {
+            assert_eq!(
+                translate(
+                    Focus::Middle,
+                    collapsed_rects(),
+                    false,
+                    Prompt::None,
+                    left_click(0, row)
+                ),
+                Action::ToggleSidebar
+            );
+            assert_eq!(
+                translate(
+                    Focus::Right,
+                    collapsed_rects(),
+                    true,
+                    Prompt::None,
+                    left_click(0, row)
+                ),
+                Action::ToggleSidebar
+            );
+        }
+        // The entry list starts right after the strip.
+        assert_eq!(
+            translate(
+                Focus::Middle,
+                collapsed_rects(),
+                false,
+                Prompt::None,
+                left_click(1, 5)
+            ),
+            Action::ClickMiddle(3)
+        );
+        // Prompts swallow the click.
+        assert_eq!(
+            translate(
+                Focus::Middle,
+                collapsed_rects(),
+                false,
+                Prompt::DeleteEntry,
+                left_click(0, 5)
+            ),
+            Action::NoOp
         );
     }
 

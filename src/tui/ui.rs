@@ -23,12 +23,25 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, skin: &MadSkin) {
 
     draw_header(frame, vchunks[0], app);
     let body = vchunks[1];
+    // A hidden Journals pane leaves a one-column `»` strip on the left.
+    let (strip_area, body) = if app.sidebar_hidden {
+        let split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(1), Constraint::Min(0)])
+            .split(body);
+        (split[0], split[1])
+    } else {
+        (Rect::default(), body)
+    };
+    // A hidden Journals pane gets zero width, so clicks can't land on it,
+    // and its sixth goes to the content pane.
+    let sidebar_sixths = if app.sidebar_hidden { 0 } else { 1 };
     let hchunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Ratio(1, 6),
+            Constraint::Ratio(sidebar_sixths, 6),
             Constraint::Ratio(2, 6),
-            Constraint::Ratio(3, 6),
+            Constraint::Ratio(4 - sidebar_sixths, 6),
         ])
         .split(body);
     let sidebar_area = hchunks[0];
@@ -37,6 +50,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, skin: &MadSkin) {
 
     app.pane_rects = PaneRects {
         sidebar: sidebar_area,
+        collapsed_strip: strip_area,
         middle: middle_area,
         right: right_area,
         sidebar_list_top: sidebar_area.y.saturating_add(1),
@@ -44,7 +58,11 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, skin: &MadSkin) {
         right_content_top: right_area.y.saturating_add(1),
     };
 
-    draw_sidebar(frame, sidebar_area, app);
+    if app.sidebar_hidden {
+        draw_collapsed_strip(frame, strip_area);
+    } else {
+        draw_sidebar(frame, sidebar_area, app);
+    }
     draw_middle(frame, middle_area, app);
     draw_right(frame, right_area, app, skin);
     // A live confirm prompt outranks a notice, which outranks transient
@@ -86,9 +104,22 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         }
         None => "   user: (not signed in)".to_string(),
     };
+    // With the Journals pane hidden, the header says which journal is open.
+    let journal_segment = if app.sidebar_hidden {
+        match app.sidebar {
+            SidebarSection::Journal(i) => app
+                .journals
+                .get(i)
+                .map(|j| format!("   journal: {}", j.name))
+                .unwrap_or_default(),
+            SidebarSection::DailyChat => "   journal: Daily Chat".to_string(),
+        }
+    } else {
+        String::new()
+    };
     let text = format!(
-        " dayone tui   profile: {}{} ",
-        app.profile_name, user_segment
+        " dayone tui   profile: {}{}{} ",
+        app.profile_name, user_segment, journal_segment
     );
     let p = Paragraph::new(text).style(
         Style::default()
@@ -112,8 +143,19 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, editing: bool, status: Option<
     } else {
         " ↑↓/jk move · Enter edit · → preview · Ctrl+N new · Ctrl+O editor · Ctrl+D delete · Esc back · Tab panes · Ctrl+Y copy · Ctrl+C quit "
     };
+    let hint = format!("{hint}· Ctrl+B journals ");
     let p = Paragraph::new(hint).style(Style::default().fg(Color::DarkGray));
     frame.render_widget(p, area);
+}
+
+/// Marks the hidden Journals pane with a `»` at the strip's vertical middle.
+fn draw_collapsed_strip(frame: &mut Frame<'_>, area: Rect) {
+    if area.height == 0 {
+        return;
+    }
+    let marker = Rect::new(area.x, area.y + area.height / 2, area.width, 1);
+    let p = Paragraph::new("»").style(Style::default().fg(Color::Cyan));
+    frame.render_widget(p, marker);
 }
 
 fn draw_sidebar(frame: &mut Frame<'_>, area: Rect, app: &App) {
