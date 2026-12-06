@@ -1026,6 +1026,9 @@ impl App {
 
     fn toggle_sidebar(&mut self) {
         self.sidebar_hidden = !self.sidebar_hidden;
+        // The content pane changes width, so the text re-wraps and a view-mode
+        // selection would point at the wrong characters.
+        self.right_selection = None;
         if self.sidebar_hidden && self.focus == Focus::Sidebar {
             self.focus = Focus::Middle;
         }

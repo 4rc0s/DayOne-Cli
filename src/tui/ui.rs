@@ -35,14 +35,22 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, skin: &MadSkin) {
     };
     // A hidden Journals pane gets zero width, so clicks can't land on it,
     // and its sixth goes to the content pane.
-    let sidebar_sixths = if app.sidebar_hidden { 0 } else { 1 };
+    let constraints = if app.sidebar_hidden {
+        [
+            Constraint::Length(0),
+            Constraint::Ratio(2, 6),
+            Constraint::Ratio(4, 6),
+        ]
+    } else {
+        [
+            Constraint::Ratio(1, 6),
+            Constraint::Ratio(2, 6),
+            Constraint::Ratio(3, 6),
+        ]
+    };
     let hchunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Ratio(sidebar_sixths, 6),
-            Constraint::Ratio(2, 6),
-            Constraint::Ratio(4 - sidebar_sixths, 6),
-        ])
+        .constraints(constraints)
         .split(body);
     let sidebar_area = hchunks[0];
     let middle_area = hchunks[1];
@@ -104,22 +112,9 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         }
         None => "   user: (not signed in)".to_string(),
     };
-    // With the Journals pane hidden, the header says which journal is open.
-    let journal_segment = if app.sidebar_hidden {
-        match app.sidebar {
-            SidebarSection::Journal(i) => app
-                .journals
-                .get(i)
-                .map(|j| format!("   journal: {}", j.name))
-                .unwrap_or_default(),
-            SidebarSection::DailyChat => "   journal: Daily Chat".to_string(),
-        }
-    } else {
-        String::new()
-    };
     let text = format!(
-        " dayone tui   profile: {}{}{} ",
-        app.profile_name, user_segment, journal_segment
+        " dayone tui   profile: {}{} ",
+        app.profile_name, user_segment
     );
     let p = Paragraph::new(text).style(
         Style::default()
@@ -228,24 +223,24 @@ fn draw_middle(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 render_empty(frame, area, border, " Entries ", "No journal selected.");
                 return;
             };
+            // With the Journals pane hidden, the entry list names its journal.
+            let title = if app.sidebar_hidden {
+                format!(" Entries — {} ", j.name)
+            } else {
+                " Entries ".to_string()
+            };
             let Some(entries) = app.entries_by_journal.get(&j.id).cloned() else {
                 render_empty(
                     frame,
                     area,
                     border,
-                    " Entries ",
+                    &title,
                     "Press Enter or select to load entries.",
                 );
                 return;
             };
             if entries.is_empty() {
-                render_empty(
-                    frame,
-                    area,
-                    border,
-                    " Entries ",
-                    "No entries in this journal.",
-                );
+                render_empty(frame, area, border, &title, "No entries in this journal.");
                 return;
             }
             let selected = *app.middle_index_entries.get(&j.id).unwrap_or(&0);
@@ -306,7 +301,7 @@ fn draw_middle(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
 
             let block = Block::default()
                 .borders(Borders::ALL)
-                .title(Span::styled(" Entries ", Style::default().fg(Color::Cyan)))
+                .title(Span::styled(title, Style::default().fg(Color::Cyan)))
                 .border_style(border);
             let list = List::new(rows).block(block).highlight_symbol("▸ ");
             let mut state = ListState::default();
@@ -731,6 +726,68 @@ fn parse_hex_color(raw: &str) -> Option<Color> {
 mod tests {
     use super::parse_hex_color;
     use ratatui::style::Color;
+
+    mod collapsed_sidebar {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        use crate::store::sqlite::{STAGING_URL, Store};
+        use crate::tui::app::App;
+        use crate::tui::event::Action;
+        use crate::tui::markdown::make_skin;
+
+        fn draw_text(app: &mut App) -> String {
+            let mut terminal = Terminal::new(TestBackend::new(100, 20)).expect("terminal");
+            let skin = make_skin();
+            terminal
+                .draw(|frame| super::super::draw(frame, app, &skin))
+                .expect("draw");
+            let buffer = terminal.backend().buffer();
+            (0..buffer.area.height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        #[test]
+        fn hidden_sidebar_leaves_strip_and_names_journal_in_entry_list() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = Store::open_at(dir.path().join("dayone.db")).expect("store");
+            store
+                .upsert_json_row(
+                    "journals",
+                    "J1",
+                    Some("2026-05-01T00:00:00.000Z"),
+                    None,
+                    r#"{"id":"J1","name":"Journal One"}"#,
+                )
+                .expect("journal");
+            let mut app = App::new("staging".to_string(), STAGING_URL, &store).expect("app");
+            app.apply(Action::Enter, &store);
+
+            let shown = draw_text(&mut app);
+            let shown_rects = app.pane_rects;
+            assert_eq!(shown_rects.collapsed_strip.width, 0);
+            assert!(shown_rects.sidebar.width > 0);
+            assert!(shown.contains("Journals"));
+            assert!(!shown.contains("Entries — Journal One"));
+
+            app.apply(Action::ToggleSidebar, &store);
+            let hidden = draw_text(&mut app);
+            let rects = app.pane_rects;
+            assert_eq!(rects.sidebar.width, 0);
+            assert_eq!(rects.collapsed_strip.width, 1);
+            assert_eq!(rects.middle.x, 1);
+            assert!(rects.right.width > shown_rects.right.width);
+            assert!(!hidden.contains("Journals"));
+            assert!(hidden.contains("»"));
+            assert!(hidden.contains("Entries — Journal One"));
+        }
+    }
 
     #[test]
     fn parses_six_digit_hex() {

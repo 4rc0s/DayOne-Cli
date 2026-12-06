@@ -13,7 +13,7 @@ For machine-readable output, use [list.md](list.md) instead. For full-text/seman
 
 ## Layout
 
-Three vertical panes at a 1/6, 2/6, 3/6 width split, plus a header and a footer.
+Three vertical panes at a 1/6, 2/6, 3/6 width split, plus a header and a footer. `Ctrl+B` hides the sidebar and gives its width to the content pane (0, 2/6, 4/6), leaving a one-column `»` strip on the left; the entry list's title then names the open journal. Press `Ctrl+B` again, click the strip, or go back to the sidebar (`Esc` / `←` / `h` from the entry list) to show it.
 
 | Pane | Role |
 |------|------|
@@ -45,7 +45,8 @@ If no session is present, the header shows `user: (not signed in)`.
 | `↑` / `↓` or `k` / `j` | Move selection (scroll the right pane when focused there). |
 | `Enter` / `→` / `l` | Open the current selection and advance focus one pane right. |
 | `Esc` / `←` / `h` / `Backspace` | Return focus one pane left; selection is preserved. |
-| `Tab` / `Shift+Tab` | Cycle focus between panes. |
+| `Tab` / `Shift+Tab` | Cycle focus between panes (skipping a hidden sidebar). |
+| `Ctrl+B` | Hide or show the sidebar, also while editing. Inside tmux with its default `Ctrl+B` prefix, press it twice. |
 | `g` / `G` / `Home` / `End` | Jump to top / bottom of the focused list. |
 | `PgUp` / `PgDn` | Scroll the right pane by 10 lines. |
 | Mouse click | Select the clicked row and focus that pane. |
