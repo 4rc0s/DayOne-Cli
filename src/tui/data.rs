@@ -77,6 +77,39 @@ pub fn load_user_summary(store: &Store, base_url: &str) -> Option<UserSummary> {
     Some(UserSummary { id, name, email })
 }
 
+/// A sync problem worth showing in the header until it's fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncWarning {
+    /// No usable encryption key: either it was never set, or the keychain
+    /// lost it and the last sync failed for that reason.
+    EncryptionKeyNotSet,
+}
+
+impl SyncWarning {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EncryptionKeyNotSet => "SYNC PAUSED: encryption key not set",
+        }
+    }
+}
+
+/// Reads only SQLite, never the keychain, so drawing the TUI can't prompt.
+/// Signed-out profiles get no warning; the header already says so.
+pub fn load_sync_warning(store: &Store, base_url: &str) -> Option<SyncWarning> {
+    let session = store
+        .get_auth_session_for_base_url(base_url)
+        .ok()
+        .flatten()?;
+    let key_missing = match store.encryption_key_storage_for_profile(session.profile_id) {
+        Ok(None) => true,
+        Ok(Some(_)) => store
+            .keychain_master_key_missing_at_last_sync(session.profile_id)
+            .unwrap_or(false),
+        Err(_) => false,
+    };
+    key_missing.then_some(SyncWarning::EncryptionKeyNotSet)
+}
+
 pub fn load_journals(store: &Store) -> Result<Vec<JournalItem>> {
     let page = ListPageRequest {
         limit: Some(LARGE_LIMIT),
@@ -627,5 +660,79 @@ mod tests {
         assert_eq!(days[0].message_count, 2);
         assert_eq!(days[1].date, "2026-04-10");
         assert_eq!(days[1].message_count, 1);
+    }
+
+    fn signed_in_store(name: &str) -> (Store, crate::store::sqlite::Profile) {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let path: PathBuf = std::env::temp_dir().join(format!("dayone-cli-tui-{name}-{unique}.db"));
+        let store = Store::open_at_with_in_memory_master_keys(&path).expect("store");
+        let profile = store.get_active_profile().unwrap().expect("active profile");
+        store
+            .save_auth_session(
+                profile.id,
+                "token",
+                "2026-12-01T00:00:00Z",
+                r#"{"id":"u1"}"#,
+            )
+            .unwrap();
+        (store, profile)
+    }
+
+    #[test]
+    fn sync_warning_when_signed_in_without_a_key() {
+        let (store, profile) = signed_in_store("warn-no-key");
+        assert_eq!(
+            load_sync_warning(&store, &profile.base_url),
+            Some(SyncWarning::EncryptionKeyNotSet)
+        );
+    }
+
+    #[test]
+    fn no_sync_warning_when_signed_out() {
+        let store = test_store("warn-signed-out");
+        let profile = store.get_active_profile().unwrap().expect("active profile");
+        assert_eq!(load_sync_warning(&store, &profile.base_url), None);
+    }
+
+    #[test]
+    fn sync_warning_follows_the_last_sync_and_clears_after_key_set() {
+        let (store, profile) = signed_in_store("warn-lost-key");
+        store
+            .set_encryption_key_for_profile(profile.id, "master-key")
+            .unwrap();
+        assert_eq!(load_sync_warning(&store, &profile.base_url), None);
+
+        // Sync failed later because the keychain lost the key.
+        let message = crate::store::StoreError::MissingKeychainMasterKey {
+            profile_id: profile.id,
+        }
+        .to_string();
+        store
+            .connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO sync_runs (started_at, finished_at, status, fatal_error)
+                 VALUES (datetime('now', '+1 minute'), datetime('now', '+1 minute'), 'failed', ?1)",
+                [&message],
+            )
+            .unwrap();
+        assert_eq!(
+            load_sync_warning(&store, &profile.base_url),
+            Some(SyncWarning::EncryptionKeyNotSet)
+        );
+
+        // `auth key-set` after that run clears it before the next sync.
+        store
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE encryption_keys SET updated_at = datetime('now', '+2 minutes')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(load_sync_warning(&store, &profile.base_url), None);
     }
 }

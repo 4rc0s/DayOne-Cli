@@ -385,6 +385,42 @@ impl Store {
         .map_err(Into::into)
     }
 
+    /// Whether the latest finished sync failed because the keychain held no
+    /// master key for this profile, and the key hasn't been set again since
+    /// that run started. Reads only SQLite, so it never prompts the keychain.
+    pub fn keychain_master_key_missing_at_last_sync(&self, profile_id: i64) -> StoreResult<bool> {
+        let conn = self.connect()?;
+        let latest = conn
+            .query_row(
+                "SELECT r.status, r.started_at, r.fatal_error,
+                        (SELECT updated_at FROM encryption_keys WHERE profile_id = ?1)
+                 FROM sync_runs r
+                 WHERE r.finished_at IS NOT NULL
+                 ORDER BY r.id DESC
+                 LIMIT 1",
+                params![profile_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((status, run_started_at, fatal_error, key_updated_at)) = latest else {
+            return Ok(false);
+        };
+        let failed_on_missing_key = status == "failed"
+            && fatal_error
+                .as_deref()
+                .is_some_and(crate::store::error::is_missing_keychain_master_key_message);
+        // Both are SQLite CURRENT_TIMESTAMP text, which sorts chronologically.
+        let key_set_since = key_updated_at.is_some_and(|updated| updated >= run_started_at);
+        Ok(failed_on_missing_key && !key_set_since)
+    }
+
     pub fn set_encryption_key_for_profile(
         &self,
         profile_id: i64,
@@ -856,6 +892,111 @@ mod tests {
         let _err = store
             .get_encryption_key_for_profile(profile.id)
             .expect_err("missing keychain entry should error");
+    }
+
+    fn insert_sync_run(store: &Store, started_at: &str, status: &str, fatal_error: Option<&str>) {
+        let finished_at = (status != "running").then_some(started_at);
+        store
+            .connect()
+            .expect("conn should open")
+            .execute(
+                "INSERT INTO sync_runs (started_at, finished_at, status, fatal_error)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![started_at, finished_at, status, fatal_error],
+            )
+            .expect("sync run should insert");
+    }
+
+    /// A store whose profile keeps its key in the keychain (sentinel row),
+    /// with the key last written at `key_updated_at`.
+    fn keychain_profile_store(name: &str, key_updated_at: &str) -> (Store, i64) {
+        let store = test_store_with_secure_store(name, TestSecureMasterKeyStore::available());
+        let profile = store
+            .get_active_profile()
+            .expect("active profile query should work")
+            .expect("active profile should exist");
+        store
+            .set_sqlite_encryption_key_for_profile(profile.id, ENCRYPTION_KEY_KEYCHAIN_SENTINEL)
+            .expect("sentinel row should save");
+        store
+            .connect()
+            .expect("conn should open")
+            .execute(
+                "UPDATE encryption_keys SET updated_at = ?2 WHERE profile_id = ?1",
+                params![profile.id, key_updated_at],
+            )
+            .expect("key timestamp should update");
+        (store, profile.id)
+    }
+
+    fn missing_key_message(profile_id: i64) -> String {
+        StoreError::MissingKeychainMasterKey { profile_id }.to_string()
+    }
+
+    #[test]
+    fn missing_key_at_last_sync_is_false_without_sync_runs() {
+        let (store, profile_id) =
+            keychain_profile_store("missing-at-sync-none", "2026-12-06 10:00:00");
+        assert!(
+            !store
+                .keychain_master_key_missing_at_last_sync(profile_id)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn missing_key_at_last_sync_detects_lost_keychain_entry() {
+        let (store, profile_id) =
+            keychain_profile_store("missing-at-sync-lost", "2026-12-06 10:00:00");
+        insert_sync_run(&store, "2026-12-06 11:00:00", "success", None);
+        let message = missing_key_message(profile_id);
+        insert_sync_run(&store, "2026-12-08 09:00:00", "failed", Some(&message));
+        // A run still in progress doesn't hide the last finished one.
+        insert_sync_run(&store, "2026-12-08 09:30:00", "running", None);
+        assert!(
+            store
+                .keychain_master_key_missing_at_last_sync(profile_id)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn missing_key_at_last_sync_clears_once_key_is_set_again() {
+        let (store, profile_id) =
+            keychain_profile_store("missing-at-sync-reset", "2026-12-08 09:05:00");
+        let message = missing_key_message(profile_id);
+        insert_sync_run(&store, "2026-12-08 09:00:00", "failed", Some(&message));
+        assert!(
+            !store
+                .keychain_master_key_missing_at_last_sync(profile_id)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn missing_key_at_last_sync_ignores_older_failures_and_other_errors() {
+        let (store, profile_id) =
+            keychain_profile_store("missing-at-sync-other", "2026-12-06 10:00:00");
+        let message = missing_key_message(profile_id);
+        insert_sync_run(&store, "2026-12-08 09:00:00", "failed", Some(&message));
+        insert_sync_run(&store, "2026-12-08 09:30:00", "success", None);
+        assert!(
+            !store
+                .keychain_master_key_missing_at_last_sync(profile_id)
+                .unwrap()
+        );
+
+        insert_sync_run(
+            &store,
+            "2026-12-08 10:00:00",
+            "failed",
+            Some("network unreachable"),
+        );
+        assert!(
+            !store
+                .keychain_master_key_missing_at_last_sync(profile_id)
+                .unwrap()
+        );
     }
 
     #[test]

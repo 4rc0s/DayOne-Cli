@@ -96,7 +96,26 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             .bg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
     );
-    frame.render_widget(p, area);
+    let Some(warning) = app.sync_warning else {
+        frame.render_widget(p, area);
+        return;
+    };
+    // The warning keeps its full width at the right; on a narrow terminal the
+    // profile and user text is what gets cut short. Plain ASCII on a red
+    // block, so it reads the same in every terminal font.
+    let label = format!(" {} ", warning.label());
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(0), Constraint::Length(label.len() as u16)])
+        .split(area);
+    frame.render_widget(p, chunks[0]);
+    let badge = Paragraph::new(label).style(
+        Style::default()
+            .fg(Color::White)
+            .bg(Color::Red)
+            .add_modifier(Modifier::BOLD),
+    );
+    frame.render_widget(badge, chunks[1]);
 }
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, editing: bool, status: Option<&str>) {
@@ -785,4 +804,73 @@ fn render_meta_spans(e: &crate::tui::data::EntryPreview, max_width: usize) -> Ve
         spans.push(Span::styled(label, Style::default().fg(Color::Green)));
     }
     spans
+}
+
+#[cfg(test)]
+mod header_tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+
+    use crate::store::sqlite::Store;
+    use crate::tui::app::App;
+    use crate::tui::data::SyncWarning;
+
+    const BADGE: &str = " SYNC PAUSED: encryption key not set ";
+
+    fn header_row(app: &App, width: u16) -> (String, Vec<Color>) {
+        let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+        terminal
+            .draw(|frame| super::draw_header(frame, frame.area(), app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let cells: Vec<_> = (0..width).map(|x| &buffer[(x, 0)]).collect();
+        (
+            cells.iter().map(|c| c.symbol()).collect(),
+            cells.iter().map(|c| c.bg).collect(),
+        )
+    }
+
+    fn app() -> App {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("dayone-cli-tui-header-{unique}.db"));
+        let store = Store::open_at_with_in_memory_master_keys(&path).unwrap();
+        App::new("production".to_string(), "https://dayone.me", &store).unwrap()
+    }
+
+    #[test]
+    fn sync_warning_sits_at_the_right_in_red() {
+        let mut app = app();
+        app.sync_warning = Some(SyncWarning::EncryptionKeyNotSet);
+        let (text, bg) = header_row(&app, 80);
+        assert!(
+            text.starts_with(" dayone tui   profile: production"),
+            "{text:?}"
+        );
+        assert!(text.ends_with(BADGE), "{text:?}");
+        let split = 80 - BADGE.len();
+        assert!(bg[split..].iter().all(|c| *c == Color::Red));
+        assert!(bg[..split].iter().all(|c| *c == Color::Cyan));
+    }
+
+    #[test]
+    fn warning_keeps_its_width_on_a_narrow_terminal() {
+        let mut app = app();
+        app.sync_warning = Some(SyncWarning::EncryptionKeyNotSet);
+        let (text, _) = header_row(&app, 50);
+        assert!(text.ends_with(BADGE), "{text:?}");
+    }
+
+    #[test]
+    fn no_badge_without_a_warning() {
+        let app = app();
+        let (text, bg) = header_row(&app, 80);
+        assert!(!text.contains("SYNC PAUSED"));
+        assert!(bg.iter().all(|c| *c == Color::Cyan));
+    }
 }

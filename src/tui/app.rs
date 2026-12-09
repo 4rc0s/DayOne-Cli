@@ -13,7 +13,8 @@ use crate::store::entries::json::EntryRowRecord;
 use crate::store::sqlite::Store;
 use crate::tui::actions;
 use crate::tui::data::{
-    self, DailyChatDay, DailyChatMessage, EntryBody, EntryPreview, JournalItem, UserSummary,
+    self, DailyChatDay, DailyChatMessage, EntryBody, EntryPreview, JournalItem, SyncWarning,
+    UserSummary,
 };
 use crate::tui::editor::EntryEditor;
 use crate::tui::event::{Action, CycleDir, Delta, Focus, PaneRects, Prompt};
@@ -144,6 +145,8 @@ pub struct App {
     /// Base URL of the active profile, needed to enqueue delete operations.
     base_url: String,
     pub user: Option<UserSummary>,
+    /// Shown at the right of the header while sync can't run.
+    pub sync_warning: Option<SyncWarning>,
     pub focus: Focus,
     pub journals: Vec<JournalItem>,
     pub daily_chat_days: Vec<DailyChatDay>,
@@ -183,6 +186,7 @@ impl App {
         let journals = data::load_journals(store)?;
         let daily_chat_days = data::load_daily_chat_days(store)?;
         let user = data::load_user_summary(store, base_url);
+        let sync_warning = data::load_sync_warning(store, base_url);
         let sidebar = if journals.is_empty() {
             SidebarSection::DailyChat
         } else {
@@ -192,6 +196,7 @@ impl App {
             profile_name,
             base_url: base_url.to_string(),
             user,
+            sync_warning,
             focus: Focus::Sidebar,
             journals,
             daily_chat_days,
@@ -1066,6 +1071,7 @@ impl App {
             Err(e) => self.status = Some(format!("refresh daily chat failed: {e}")),
         }
         self.user = data::load_user_summary(store, base_url);
+        self.sync_warning = data::load_sync_warning(store, base_url);
 
         self.restore_sidebar(selected_journal_id.as_deref());
         self.entries_by_journal.clear();

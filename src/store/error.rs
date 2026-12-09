@@ -47,6 +47,17 @@ pub enum StoreError {
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
+/// The part of the `MissingKeychainMasterKey` message that doesn't vary.
+/// A failed sync stores its error as text in `sync_runs.fatal_error`, so
+/// readers of that table recognise this error by it.
+const MISSING_KEYCHAIN_MASTER_KEY_MARKER: &str =
+    "is set to keychain mode but no keychain entry exists";
+
+/// Whether an error message recorded by sync is `MissingKeychainMasterKey`.
+pub(crate) fn is_missing_keychain_master_key_message(message: &str) -> bool {
+    message.contains(MISSING_KEYCHAIN_MASTER_KEY_MARKER)
+}
+
 impl From<rusqlite::Error> for StoreError {
     fn from(error: rusqlite::Error) -> Self {
         crate::diagnostics::record_sqlite_failure(
@@ -82,5 +93,19 @@ impl StoreError {
             context: context.into(),
             source,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_keychain_master_key_message_is_recognised() {
+        let message = StoreError::MissingKeychainMasterKey { profile_id: 7 }.to_string();
+        assert!(is_missing_keychain_master_key_message(&message));
+        assert!(!is_missing_keychain_master_key_message(
+            &StoreError::KeychainUnavailable("no session bus".to_owned()).to_string()
+        ));
     }
 }
