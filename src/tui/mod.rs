@@ -5,10 +5,12 @@ mod editor;
 mod event;
 mod markdown;
 mod preview;
+mod state;
 mod ui;
 mod watch;
 
 use std::io;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -27,9 +29,33 @@ use ratatui::backend::CrosstermBackend;
 use crate::external_editor as external;
 use crate::store::sqlite::Store;
 use crate::tui::app::{App, ExternalEditOutcome, ExternalEditRequest, kept_notice};
-use crate::tui::event::translate;
+use crate::tui::event::{Action, translate};
 use crate::tui::markdown::make_skin;
+use crate::tui::state::TuiState;
 use crate::tui::watch::DbWatcher;
+
+/// Reopen with the Journals pane hidden if it was hidden when last changed.
+/// Goes through the same toggle as Ctrl+B so focus moves off the hidden pane.
+fn restore_layout(app: &mut App, state: TuiState, store: &Store) {
+    if state.sidebar_hidden && !app.sidebar_hidden {
+        app.apply(Action::ToggleSidebar, store);
+    }
+}
+
+/// Save the layout whenever an action showed or hid the Journals pane
+/// (Ctrl+B, the `»` strip, or going back to the journals). A failed save only
+/// costs the next run its layout, so it's reported in the footer, not raised.
+fn save_layout_if_changed(app: &mut App, config_dir: &Path, sidebar_was_hidden: bool) {
+    if app.sidebar_hidden == sidebar_was_hidden {
+        return;
+    }
+    let state = TuiState {
+        sidebar_hidden: app.sidebar_hidden,
+    };
+    if let Err(e) = state.save(config_dir) {
+        app.status = Some(format!("couldn't save pane layout: {e:#}"));
+    }
+}
 
 /// Put the terminal into the TUI's mode: raw input, alternate screen, mouse
 /// capture, bracketed paste.
@@ -133,6 +159,7 @@ pub fn run(
     profile_name: &str,
     base_url: &str,
     configured_editor: Option<&str>,
+    config_dir: &Path,
 ) -> Result<()> {
     let _guard = TerminalGuard::enter()?;
     let default_hook = std::panic::take_hook();
@@ -147,6 +174,7 @@ pub fn run(
     let mut watcher = DbWatcher::new(store)?;
     let mut app = App::new(profile_name.to_string(), base_url, store)?;
     let skin = make_skin();
+    restore_layout(&mut app, TuiState::load(config_dir), store);
 
     app.ensure_middle_loaded(store);
     app.ensure_right_loaded(store);
@@ -187,7 +215,9 @@ pub fn run(
                 app.prompt(),
                 ev,
             );
+            let sidebar_was_hidden = app.sidebar_hidden;
             app.apply(action, store);
+            save_layout_if_changed(&mut app, config_dir, sidebar_was_hidden);
             if let Some(request) = app.take_external_edit() {
                 run_external_edit(&mut terminal, &mut app, store, request, configured_editor)?;
                 // Time spent in the editor doesn't count toward the result
@@ -225,4 +255,93 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::{restore_layout, save_layout_if_changed};
+    use crate::store::sqlite::{STAGING_URL, Store};
+    use crate::tui::app::App;
+    use crate::tui::event::{Action, Focus};
+    use crate::tui::state::TuiState;
+
+    fn app_with_journal() -> (tempfile::TempDir, Store, App) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_at(dir.path().join("dayone.db")).expect("store");
+        store
+            .upsert_json_row(
+                "journals",
+                "J1",
+                Some("2026-05-01T00:00:00.000Z"),
+                None,
+                r#"{"id":"J1","name":"Journal One"}"#,
+            )
+            .expect("journal");
+        let app = App::new("staging".to_string(), STAGING_URL, &store).expect("app");
+        (dir, store, app)
+    }
+
+    #[test]
+    fn restoring_hidden_layout_hides_pane_and_moves_focus_off_it() {
+        let (_dir, store, mut app) = app_with_journal();
+        assert_eq!(app.focus, Focus::Sidebar);
+        restore_layout(
+            &mut app,
+            TuiState {
+                sidebar_hidden: true,
+            },
+            &store,
+        );
+        assert!(app.sidebar_hidden);
+        assert_eq!(app.focus, Focus::Middle);
+    }
+
+    #[test]
+    fn restoring_default_layout_changes_nothing() {
+        let (_dir, store, mut app) = app_with_journal();
+        restore_layout(&mut app, TuiState::default(), &store);
+        assert!(!app.sidebar_hidden);
+        assert_eq!(app.focus, Focus::Sidebar);
+    }
+
+    #[test]
+    fn toggling_saves_layout_and_back_saves_it_shown() {
+        let (dir, store, mut app) = app_with_journal();
+        let cfg = dir.path().join("cfg");
+
+        let was = app.sidebar_hidden;
+        app.apply(Action::ToggleSidebar, &store);
+        save_layout_if_changed(&mut app, &cfg, was);
+        assert!(TuiState::load(&cfg).sidebar_hidden);
+
+        // Going back to the journals shows the pane, and that is saved too.
+        let was = app.sidebar_hidden;
+        app.apply(Action::Back, &store);
+        save_layout_if_changed(&mut app, &cfg, was);
+        assert!(!app.sidebar_hidden);
+        assert!(!TuiState::load(&cfg).sidebar_hidden);
+    }
+
+    #[test]
+    fn unchanged_layout_writes_nothing() {
+        let (dir, store, mut app) = app_with_journal();
+        let cfg = dir.path().join("cfg");
+        let was = app.sidebar_hidden;
+        app.apply(Action::Cycle(crate::tui::event::CycleDir::Forward), &store);
+        save_layout_if_changed(&mut app, &cfg, was);
+        assert!(!cfg.exists());
+    }
+
+    #[test]
+    fn failed_save_is_reported_in_status() {
+        let (dir, store, mut app) = app_with_journal();
+        // A regular file where the config directory should be makes the save fail.
+        let cfg = dir.path().join("not-a-dir");
+        std::fs::write(&cfg, "").expect("write");
+        let was = app.sidebar_hidden;
+        app.apply(Action::ToggleSidebar, &store);
+        save_layout_if_changed(&mut app, &cfg, was);
+        let status = app.status.clone().unwrap_or_default();
+        assert!(status.starts_with("couldn't save pane layout"), "{status}");
+    }
 }

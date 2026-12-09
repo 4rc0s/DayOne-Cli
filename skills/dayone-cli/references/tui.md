@@ -13,7 +13,7 @@ For machine-readable output, use [list.md](list.md) instead. For full-text/seman
 
 ## Layout
 
-Three vertical panes at a 1/6, 2/6, 3/6 width split, plus a header and a footer. `Ctrl+B` hides the sidebar and gives its width to the content pane (0, 2/6, 4/6), leaving a one-column `»` strip on the left; the entry list's title then names the open journal. Press `Ctrl+B` again, click the strip, or go back to the sidebar (`Esc` / `←` / `h` from the entry list) to show it.
+Three vertical panes at a 1/6, 2/6, 3/6 width split, plus a header and a footer. `Ctrl+B` hides the sidebar and gives its width to the content pane (0, 2/6, 4/6), leaving a one-column `»` strip on the left; the entry list's title then names the open journal. Press `Ctrl+B` again, click the strip, or go back to the sidebar (`Esc` / `←` / `h` from the entry list) to show it. The TUI remembers whether the sidebar was hidden and reopens that way; the setting is kept in `tui-state.toml` in the config directory.
 
 | Pane | Role |
 |------|------|
