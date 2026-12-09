@@ -1,5 +1,5 @@
 use rusqlite::{OptionalExtension, params};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::io::IsTerminal;
 
 use crate::store::profiles::{short_hash, user_id_from_session_json};
@@ -71,7 +71,9 @@ fn map_keyring_error(err: keyring_core::Error, interaction_disabled: bool) -> St
 #[cfg(target_os = "macos")]
 static KEYCHAIN_OPERATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(target_os = "macos")]
+/// Whether someone can answer a keychain or keyring unlock prompt: a local
+/// terminal, not an SSH session or a scheduled job.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn keychain_interaction_is_available() -> bool {
     keychain_interaction_is_available_for(
         std::io::stdin().is_terminal()
@@ -81,7 +83,7 @@ fn keychain_interaction_is_available() -> bool {
     )
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn keychain_interaction_is_available_for(terminal_is_available: bool, ssh_session: bool) -> bool {
     terminal_is_available && !ssh_session
 }
@@ -1255,7 +1257,7 @@ mod tests {
         assert_eq!(migrated.as_deref(), Some("legacy-key"));
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn keychain_interaction_requires_local_terminal() {
         assert!(keychain_interaction_is_available_for(true, false));

@@ -2,15 +2,23 @@
 //!
 //! The key goes to the freedesktop Secret Service (GNOME Keyring, KWallet,
 //! oo7), which keeps it across reboots. The kernel keyring (keyutils), which
-//! a reboot clears, is used only when no Secret Service is reachable, or when
-//! one is reachable but refuses the operation (for example a locked keyring
-//! whose unlock prompt was dismissed). A key that an earlier version stored in
-//! the kernel keyring moves to the Secret Service the first time it's read.
+//! a reboot clears, is used only when no Secret Service is reachable, when the
+//! login keyring is locked and nobody is at a terminal to unlock it, or when
+//! the Secret Service refuses the operation. A key that an earlier version
+//! stored in the kernel keyring moves to the Secret Service the first time
+//! it's read.
+//!
+//! The lock state is checked before every operation instead of relying on
+//! the Secret Service to prompt: oo7 can't search a locked keyring (it
+//! returns no items, so a stored key looks missing), and writing to a locked
+//! keyring waits on an unlock dialog, which a scheduled sync must not do.
 
 use keyring_core::api::CredentialStoreApi;
 use keyring_core::{Entry, Error};
+use secret_service::EncryptionType;
+use secret_service::blocking::SecretService as SecretServiceClient;
 
-use super::{MASTER_KEY_SERVICE, map_keyring_error};
+use super::{MASTER_KEY_SERVICE, keychain_interaction_is_available, map_keyring_error};
 use crate::store::StoreResult;
 
 /// One place a master key can live, keyed by account.
@@ -44,6 +52,16 @@ impl<F: Fn(&str) -> keyring_core::Result<Entry>> KeyBackend for StoreBackend<F> 
     }
 }
 
+/// What the Secret Service can do for this operation.
+enum SecretService<B> {
+    /// No session bus, or nothing provides `org.freedesktop.secrets`.
+    Unreachable,
+    /// The login keyring is locked, and either nobody can answer an unlock
+    /// prompt or the prompt was dismissed.
+    Locked,
+    Ready(B),
+}
+
 fn keyutils_entry(account: &str) -> keyring_core::Result<Entry> {
     let store = linux_keyutils_keyring_store::Store::new_with_configuration(
         // Match keyring 3's credential names so existing keys remain accessible.
@@ -52,18 +70,47 @@ fn keyutils_entry(account: &str) -> keyring_core::Result<Entry> {
     store.build(MASTER_KEY_SERVICE, account, None)
 }
 
-/// The Secret Service backend, or `None` when no Secret Service is reachable
-/// (no session bus, or nothing provides `org.freedesktop.secrets`).
-fn secret_service() -> Option<impl KeyBackend> {
-    let store = zbus_secret_service_keyring_store::Store::new().ok()?;
-    Some(StoreBackend(move |account: &str| {
+fn open_secret_service() -> SecretService<impl KeyBackend> {
+    let Ok(store) = zbus_secret_service_keyring_store::Store::new() else {
+        return SecretService::Unreachable;
+    };
+    if !login_keyring_usable(keychain_interaction_is_available()) {
+        return SecretService::Locked;
+    }
+    SecretService::Ready(StoreBackend(move |account: &str| {
         store.build(MASTER_KEY_SERVICE, account, None)
     }))
 }
 
+/// Whether the default (login) collection is unlocked, unlocking it first
+/// when someone is at a terminal to answer the prompt. If the lock state
+/// can't be read (for example no default collection exists yet), the store's
+/// own behaviour applies.
+fn login_keyring_usable(can_prompt: bool) -> bool {
+    // Plain: no secret crosses this connection, so skip the key exchange.
+    let Ok(client) = SecretServiceClient::connect(EncryptionType::Plain) else {
+        return true;
+    };
+    let Ok(collection) = client.get_default_collection() else {
+        return true;
+    };
+    match collection.is_locked() {
+        Ok(false) | Err(_) => true,
+        Ok(true) => can_prompt && collection.unlock().is_ok(),
+    }
+}
+
+fn locked_error() -> Error {
+    Error::NoStorageAccess(
+        "the login keyring is locked. Unlock it (log in with your password, or open a \
+         program that uses it, such as Passwords and Keys), then retry"
+            .into(),
+    )
+}
+
 pub(super) fn set_master_key(account: &str, master_key: &str) -> StoreResult<()> {
     set_with(
-        secret_service().as_ref(),
+        &open_secret_service(),
         &StoreBackend(keyutils_entry),
         account,
         master_key,
@@ -73,7 +120,7 @@ pub(super) fn set_master_key(account: &str, master_key: &str) -> StoreResult<()>
 
 pub(super) fn get_master_key(account: &str) -> StoreResult<Option<String>> {
     get_with(
-        secret_service().as_ref(),
+        &open_secret_service(),
         &StoreBackend(keyutils_entry),
         account,
     )
@@ -82,7 +129,7 @@ pub(super) fn get_master_key(account: &str) -> StoreResult<Option<String>> {
 
 pub(super) fn delete_master_key(account: &str) -> StoreResult<()> {
     delete_with(
-        secret_service().as_ref(),
+        &open_secret_service(),
         &StoreBackend(keyutils_entry),
         account,
     )
@@ -90,12 +137,12 @@ pub(super) fn delete_master_key(account: &str) -> StoreResult<()> {
 }
 
 fn set_with(
-    secret_service: Option<&impl KeyBackend>,
+    secret_service: &SecretService<impl KeyBackend>,
     keyutils: &impl KeyBackend,
     account: &str,
     master_key: &str,
 ) -> keyring_core::Result<()> {
-    if let Some(ss) = secret_service
+    if let SecretService::Ready(ss) = secret_service
         && ss.set(account, master_key).is_ok()
     {
         // A copy left in the kernel keyring would go stale.
@@ -106,12 +153,23 @@ fn set_with(
 }
 
 fn get_with(
-    secret_service: Option<&impl KeyBackend>,
+    secret_service: &SecretService<impl KeyBackend>,
     keyutils: &impl KeyBackend,
     account: &str,
 ) -> keyring_core::Result<Option<String>> {
-    let Some(ss) = secret_service else {
-        return keyutils.get(account);
+    let ss = match secret_service {
+        SecretService::Unreachable => return keyutils.get(account),
+        // The key may be in the kernel keyring from a fallback write or an
+        // earlier version. If not, say the keyring is locked: the key is
+        // probably there, and a missing-key error would send people to
+        // `auth key-set` for nothing.
+        SecretService::Locked => {
+            return match keyutils.get(account)? {
+                Some(value) => Ok(Some(value)),
+                None => Err(locked_error()),
+            };
+        }
+        SecretService::Ready(ss) => ss,
     };
     match ss.get(account) {
         Ok(Some(value)) => Ok(Some(value)),
@@ -126,9 +184,9 @@ fn get_with(
             }
             Ok(Some(value))
         }
-        // Reachable but refused (say, locked and the prompt dismissed): a
-        // fallback write may have put the key in the kernel keyring. If not,
-        // report why the Secret Service failed, not a missing key.
+        // Reachable but refused: a fallback write may have put the key in
+        // the kernel keyring. If not, report why the Secret Service failed,
+        // not a missing key.
         Err(ss_err) => match keyutils.get(account) {
             Ok(Some(value)) => Ok(Some(value)),
             _ => Err(ss_err),
@@ -137,11 +195,16 @@ fn get_with(
 }
 
 fn delete_with(
-    secret_service: Option<&impl KeyBackend>,
+    secret_service: &SecretService<impl KeyBackend>,
     keyutils: &impl KeyBackend,
     account: &str,
 ) -> keyring_core::Result<()> {
-    let ss_result = secret_service.map_or(Ok(()), |ss| ss.delete(account));
+    let ss_result = match secret_service {
+        SecretService::Ready(ss) => ss.delete(account),
+        SecretService::Unreachable => Ok(()),
+        // Can't reach the copy in a locked keyring; say so.
+        SecretService::Locked => Err(locked_error()),
+    };
     let keyutils_result = keyutils.delete(account);
     ss_result.and(keyutils_result)
 }
@@ -186,6 +249,18 @@ mod tests {
         }
     }
 
+    impl<B: KeyBackend> KeyBackend for &B {
+        fn get(&self, account: &str) -> keyring_core::Result<Option<String>> {
+            (**self).get(account)
+        }
+        fn set(&self, account: &str, master_key: &str) -> keyring_core::Result<()> {
+            (**self).set(account, master_key)
+        }
+        fn delete(&self, account: &str) -> keyring_core::Result<()> {
+            (**self).delete(account)
+        }
+    }
+
     impl KeyBackend for FakeBackend {
         fn get(&self, account: &str) -> keyring_core::Result<Option<String>> {
             if self.refuse {
@@ -219,7 +294,7 @@ mod tests {
     fn set_prefers_secret_service_and_clears_kernel_copy() {
         let ss = FakeBackend::default();
         let keyutils = FakeBackend::with(ACCOUNT, "old");
-        set_with(Some(&ss), &keyutils, ACCOUNT, "new").unwrap();
+        set_with(&SecretService::Ready(&ss), &keyutils, ACCOUNT, "new").unwrap();
         assert_eq!(ss.holds(ACCOUNT).as_deref(), Some("new"));
         assert_eq!(keyutils.holds(ACCOUNT), None);
     }
@@ -227,11 +302,23 @@ mod tests {
     #[test]
     fn set_falls_back_to_kernel_keyring() {
         let keyutils = FakeBackend::default();
-        set_with(None::<&FakeBackend>, &keyutils, ACCOUNT, "k").unwrap();
+        set_with(
+            &SecretService::<&FakeBackend>::Unreachable,
+            &keyutils,
+            ACCOUNT,
+            "k",
+        )
+        .unwrap();
         assert_eq!(keyutils.holds(ACCOUNT).as_deref(), Some("k"));
 
         let keyutils = FakeBackend::default();
-        set_with(Some(&FakeBackend::refusing()), &keyutils, ACCOUNT, "k").unwrap();
+        set_with(
+            &SecretService::Ready(&FakeBackend::refusing()),
+            &keyutils,
+            ACCOUNT,
+            "k",
+        )
+        .unwrap();
         assert_eq!(keyutils.holds(ACCOUNT).as_deref(), Some("k"));
     }
 
@@ -240,7 +327,9 @@ mod tests {
         let ss = FakeBackend::default();
         let keyutils = FakeBackend::with(ACCOUNT, "k");
         assert_eq!(
-            get_with(Some(&ss), &keyutils, ACCOUNT).unwrap().as_deref(),
+            get_with(&SecretService::Ready(&ss), &keyutils, ACCOUNT)
+                .unwrap()
+                .as_deref(),
             Some("k")
         );
         assert_eq!(ss.holds(ACCOUNT).as_deref(), Some("k"));
@@ -250,10 +339,20 @@ mod tests {
     #[test]
     fn get_without_secret_service_reads_kernel_keyring() {
         let keyutils = FakeBackend::with(ACCOUNT, "k");
-        let value = get_with(None::<&FakeBackend>, &keyutils, ACCOUNT).unwrap();
+        let value = get_with(
+            &SecretService::<&FakeBackend>::Unreachable,
+            &keyutils,
+            ACCOUNT,
+        )
+        .unwrap();
         assert_eq!(value.as_deref(), Some("k"));
         assert_eq!(
-            get_with(None::<&FakeBackend>, &FakeBackend::default(), ACCOUNT).unwrap(),
+            get_with(
+                &SecretService::<&FakeBackend>::Unreachable,
+                &FakeBackend::default(),
+                ACCOUNT
+            )
+            .unwrap(),
             None
         );
     }
@@ -262,17 +361,22 @@ mod tests {
     fn get_from_refusing_secret_service_uses_kernel_copy_or_reports_why() {
         let refusing = FakeBackend::refusing();
         let keyutils = FakeBackend::with(ACCOUNT, "k");
-        let value = get_with(Some(&refusing), &keyutils, ACCOUNT).unwrap();
+        let value = get_with(&SecretService::Ready(&refusing), &keyutils, ACCOUNT).unwrap();
         assert_eq!(value.as_deref(), Some("k"));
 
-        let err = get_with(Some(&refusing), &FakeBackend::default(), ACCOUNT).unwrap_err();
+        let err = get_with(
+            &SecretService::Ready(&refusing),
+            &FakeBackend::default(),
+            ACCOUNT,
+        )
+        .unwrap_err();
         assert!(matches!(err, Error::NoStorageAccess(_)));
     }
 
     #[test]
     fn get_reports_missing_key_as_none() {
         let value = get_with(
-            Some(&FakeBackend::default()),
+            &SecretService::Ready(&FakeBackend::default()),
             &FakeBackend::default(),
             ACCOUNT,
         );
@@ -283,8 +387,37 @@ mod tests {
     fn delete_clears_both_backends() {
         let ss = FakeBackend::with(ACCOUNT, "k");
         let keyutils = FakeBackend::with(ACCOUNT, "k");
-        delete_with(Some(&ss), &keyutils, ACCOUNT).unwrap();
+        delete_with(&SecretService::Ready(&ss), &keyutils, ACCOUNT).unwrap();
         assert_eq!(ss.holds(ACCOUNT), None);
+        assert_eq!(keyutils.holds(ACCOUNT), None);
+    }
+
+    const LOCKED: SecretService<&FakeBackend> = SecretService::Locked;
+
+    #[test]
+    fn locked_keyring_reads_kernel_copy_or_says_locked() {
+        let keyutils = FakeBackend::with(ACCOUNT, "k");
+        let value = get_with(&LOCKED, &keyutils, ACCOUNT).unwrap();
+        assert_eq!(value.as_deref(), Some("k"));
+
+        let err = get_with(&LOCKED, &FakeBackend::default(), ACCOUNT).unwrap_err();
+        assert!(
+            matches!(&err, Error::NoStorageAccess(cause) if cause.to_string().contains("locked")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn locked_keyring_writes_go_to_kernel_keyring() {
+        let keyutils = FakeBackend::default();
+        set_with(&LOCKED, &keyutils, ACCOUNT, "k").unwrap();
+        assert_eq!(keyutils.holds(ACCOUNT).as_deref(), Some("k"));
+    }
+
+    #[test]
+    fn locked_keyring_delete_clears_kernel_copy_and_says_locked() {
+        let keyutils = FakeBackend::with(ACCOUNT, "k");
+        assert!(delete_with(&LOCKED, &keyutils, ACCOUNT).is_err());
         assert_eq!(keyutils.holds(ACCOUNT), None);
     }
 
@@ -301,7 +434,9 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         );
-        let ss = secret_service().expect("a Secret Service should be reachable");
+        let SecretService::Ready(ss) = open_secret_service() else {
+            panic!("an unlocked Secret Service should be reachable");
+        };
         let keyutils = StoreBackend(keyutils_entry);
 
         // As an earlier version left it: only in the kernel keyring.
