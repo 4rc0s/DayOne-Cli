@@ -6,6 +6,9 @@ use crate::store::profiles::{short_hash, user_id_from_session_json};
 use crate::store::sqlite::{Profile, Store};
 use crate::store::{StoreError, StoreResult};
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 pub const ENCRYPTION_KEY_KEYCHAIN_SENTINEL: &str = "keychain";
 const MASTER_KEY_SERVICE: &str = "dayone-cli";
 const MASTER_KEY_ACCOUNT_PREFIX: &str = "master-key:";
@@ -83,6 +86,7 @@ fn keychain_interaction_is_available_for(terminal_is_available: bool, ssh_sessio
     terminal_is_available && !ssh_session
 }
 
+#[cfg(not(target_os = "linux"))]
 struct KeychainOperationGuard {
     // Drop the interaction guard before releasing the process-wide operation
     // lock so another keychain call cannot start while UI policy is restoring.
@@ -94,6 +98,7 @@ struct KeychainOperationGuard {
     interaction_disabled: bool,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl KeychainOperationGuard {
     fn acquire() -> StoreResult<Self> {
         #[cfg(target_os = "macos")]
@@ -137,6 +142,8 @@ impl KeychainOperationGuard {
     }
 }
 
+// Linux keeps the key in two places (Secret Service, kernel keyring); see `linux`.
+#[cfg(not(target_os = "linux"))]
 fn secure_master_key_entry(account: &str) -> keyring_core::Result<keyring_core::Entry> {
     use keyring_core::api::CredentialStoreApi;
 
@@ -146,15 +153,25 @@ fn secure_master_key_entry(account: &str) -> keyring_core::Result<keyring_core::
     #[cfg(target_os = "windows")]
     let store = windows_native_keyring_store::Store::new()?;
 
-    #[cfg(target_os = "linux")]
-    let store = linux_keyutils_keyring_store::Store::new_with_configuration(
-        // Match keyring 3's credential names so existing keys remain accessible.
-        &std::collections::HashMap::from([("prefix", "keyring-rs:")]),
-    )?;
-
     store.build(MASTER_KEY_SERVICE, account, None)
 }
 
+#[cfg(target_os = "linux")]
+impl SecureMasterKeyStore for SystemSecureMasterKeyStore {
+    fn set_master_key(&self, account: &str, master_key: &str) -> StoreResult<()> {
+        linux::set_master_key(account, master_key)
+    }
+
+    fn get_master_key(&self, account: &str) -> StoreResult<Option<String>> {
+        linux::get_master_key(account)
+    }
+
+    fn delete_master_key(&self, account: &str) -> StoreResult<()> {
+        linux::delete_master_key(account)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 impl SecureMasterKeyStore for SystemSecureMasterKeyStore {
     fn set_master_key(&self, account: &str, master_key: &str) -> StoreResult<()> {
         let guard = KeychainOperationGuard::acquire()?;
