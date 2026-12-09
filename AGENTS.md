@@ -47,6 +47,10 @@ When implementing features, start here:
   3. active SQLite profile
   4. build default (staging, or production with `production-default` feature)
 
+## Rust Dependency Security Fixes
+
+- For a security fix in a direct Rust dependency, set the minimum in `Cargo.toml` to a patched version. Use a compatible version requirement, not an exact pin. Update `Cargo.lock` to resolve a patched version, then run `cargo audit`.
+
 ## Validation Checklist for New Changes
 
 After implementing a change, verify:
@@ -58,6 +62,7 @@ After implementing a change, verify:
 
 ## Notes for Agents
 
+- Before you add a Rust dependency, check the crate and proposed version in the [RustSec Advisory Database](https://rustsec.org/advisories/). After Cargo updates `Cargo.lock`, run `cargo audit` to check direct and transitive dependencies. Review warnings as well as errors. An unmaintained crate can produce a warning even when the audit passes. If the audit reports an issue, compare with `main` to see whether the change introduced it.
 - Add new integration suites as modules under `tests/integration/` (declared in `tests/integration/main.rs`) rather than as new top-level `tests/*.rs` files. Each top-level file is linked into its own large executable.
 - Prefer updating existing command patterns rather than creating one-off behavior.
 - Keep output machine-readable JSON unless a human-readable mode is explicitly requested.
