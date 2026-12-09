@@ -38,6 +38,8 @@ dayone tui   profile: production   user: Alex Example <alex@example.com>
 
 If no session is present, the header shows `user: (not signed in)`.
 
+When sync can't store entries because the encryption key is missing, the header ends with `SYNC PAUSED: encryption key not set` in red. That happens when you're signed in but no key was ever set, or when the last finished sync failed because the system keychain no longer held the key (on Linux the kernel keyring is cleared on reboot). Run `dayone auth key-set`; the warning clears as soon as the key is saved or a sync succeeds.
+
 ## Keybindings
 
 | Key | Action |
