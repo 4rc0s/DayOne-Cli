@@ -1212,6 +1212,7 @@ async fn dispatch_command(
             store,
             profile_name,
             base_url,
+            config.preferences.sync_on_save.unwrap_or(true),
             config.preferences.editor.as_deref(),
         )?,
         TopLevelCommand::Doctor(_) => unreachable!("handled before config initialization"),

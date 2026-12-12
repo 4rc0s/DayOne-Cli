@@ -54,6 +54,9 @@ impl AnalyticsConfig {
 pub struct PreferencesConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor: Option<String>,
+    /// Sync soon after the TUI saves or deletes an entry. Unset means on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_on_save: Option<bool>,
 }
 
 impl PreferencesConfig {

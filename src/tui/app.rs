@@ -168,6 +168,10 @@ pub struct App {
     /// Set when Ctrl+D is pressed on an entry; cleared on confirm/cancel.
     pending_delete: Option<PendingDelete>,
     pub should_quit: bool,
+    /// Set when this session queues outbox work (a save or delete), so the
+    /// event loop can ask for a sync. The loop clears it with
+    /// [`App::take_local_change`].
+    local_change: bool,
     /// Present while the content pane is in edit mode. Holds the scratch buffer
     /// for the entry being edited.
     pub editor: Option<EntryEditor>,
@@ -210,6 +214,7 @@ impl App {
             right_rendered_lines: Vec::new(),
             pending_delete: None,
             should_quit: false,
+            local_change: false,
             editor: None,
             pending_confirm: None,
             pending_external_edit: None,
@@ -519,6 +524,7 @@ impl App {
     /// Bring the in-memory caches in line with a body just saved, so the
     /// rendered view and middle-pane preview reflect it immediately.
     fn after_save(&mut self, store: &Store, journal_id: String, entry_id: String, body: String) {
+        self.local_change = true;
         self.entry_bodies.put(
             entry_id.clone(),
             EntryBody {
@@ -777,6 +783,11 @@ impl App {
         })
     }
 
+    /// Report and clear whether outbox work was queued since the last call.
+    pub fn take_local_change(&mut self) -> bool {
+        std::mem::take(&mut self.local_change)
+    }
+
     fn begin_delete(&mut self) {
         match self.current_delete_target() {
             // The prompt itself is rendered from `confirm_prompt()`, which
@@ -803,6 +814,7 @@ impl App {
             Ok(_) => {
                 // Reload so the tombstoned entry drops out of the sidebar and
                 // selection lands on a neighbouring entry.
+                self.local_change = true;
                 self.refresh_from_store(store, &base_url);
                 self.status = Some("Entry deleted".to_string());
             }
@@ -1645,6 +1657,9 @@ mod tests {
         app.apply(Action::EditSave, &store);
 
         assert_eq!(entry_body_in_store(&store, "entry-1"), "hi!");
+        // The save asks the event loop for a sync, once.
+        assert!(app.take_local_change());
+        assert!(!app.take_local_change());
         // The save mirrors `entry write`, enqueuing an entry update outbox item.
         let leased = store
             .lease_outbox_items(i64::MAX, 10)

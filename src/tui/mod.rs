@@ -1,5 +1,6 @@
 mod actions;
 mod app;
+mod autosync;
 pub mod data;
 mod editor;
 mod event;
@@ -132,6 +133,7 @@ pub fn run(
     store: &Store,
     profile_name: &str,
     base_url: &str,
+    sync_on_save: bool,
     configured_editor: Option<&str>,
 ) -> Result<()> {
     let _guard = TerminalGuard::enter()?;
@@ -144,6 +146,7 @@ pub fn run(
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend).context("failed to init terminal")?;
 
+    let mut autosync = autosync::AutoSync::for_profile(sync_on_save, profile_name, base_url);
     let mut watcher = DbWatcher::new(store)?;
     let mut app = App::new(profile_name.to_string(), base_url, store)?;
     let skin = make_skin();
@@ -197,6 +200,14 @@ pub fn run(
             should_draw = true;
         }
 
+        if app.take_local_change() {
+            autosync.request(Instant::now());
+        }
+        if let Some(message) = autosync.poll(Instant::now()) {
+            app.status = Some(message);
+            should_draw = true;
+        }
+
         if watcher.changed()? {
             app.refresh_from_store(store, base_url);
             should_draw = true;
@@ -218,6 +229,7 @@ pub fn run(
         }
 
         if app.should_quit {
+            autosync.flush_on_quit();
             break;
         }
         if should_draw {
